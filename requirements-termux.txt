@@ -1,0 +1,24 @@
+# Termux / Android dependency set.
+#
+# numpy is deliberately ABSENT. Android's bionic libc has no `long double`
+# complex math (ctanhl, csinhl, ...), so numpy's source build fails outright:
+#
+#   error: call to undeclared library function 'ctanhl'
+#
+# Termux ships a patched build instead — install it with the system package
+# manager and let the venv see it:
+#
+#   pkg install python-numpy
+#   python -m venv --system-site-packages .venv
+#
+# Same reasoning for uvicorn: the [standard] extra pulls uvloop and httptools,
+# which also fight bionic. Plain uvicorn is enough for a local API.
+
+fastapi>=0.115
+uvicorn>=0.30
+pydantic>=2.10
+pydantic-settings>=2.6
+python-dotenv>=1.0
+SQLAlchemy>=2.0
+httpx>=0.27
+anthropic>=0.69

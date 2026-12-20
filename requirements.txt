@@ -1,0 +1,11 @@
+# Tragent — kept lean so it installs cleanly on Python 3.11–3.14.
+SQLAlchemy>=2.0
+anthropic>=0.69
+fastapi>=0.115
+httpx>=0.27
+mcp>=2.0
+numpy>=1.26
+pydantic-settings>=2.6
+pydantic>=2.10
+python-dotenv>=1.0
+uvicorn[standard]>=0.30

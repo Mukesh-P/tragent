@@ -1,0 +1,15 @@
+*.db
+*.db-shm
+*.db-wal
+*.pyc
+.DS_Store
+.env
+.tragent.lock
+.venv/
+__pycache__/
+data/*.json
+logs/
+
+# Local tooling
+.mcp.json
+*.log

@@ -1,0 +1,1517 @@
+================================================================================
+TRAGENT — CODE LOGIC
+How the system runs, how every number is computed, and every formula in it.
+================================================================================
+
+Generated 2026-09-30 by reading the source. Line references are file:line.
+Scope: app/ and scripts/ (~9,000 lines).
+
+Read this alongside README.md. README says what Tragent is for; this file says
+what it actually computes.
+
+
+================================================================================
+0. THE ONE-PARAGRAPH MODEL
+================================================================================
+
+Tragent collects news and prices, converts both into a "driver state" for each
+of 15 macro drivers, projects those driver states onto 43 sectors through a
+hand-authored coefficient matrix, enumerates every joint combination of the
+active drivers to get a probability distribution per sector, then publishes the
+result on Algotra's 100-centred score scale with rule-based downgrades attached.
+
+Everything up to publication is DETERMINISTIC. Same data in, same view out. No
+LLM is involved in producing any number. The agent layer sits above the engine
+and reasons about its output; it never replaces a computation.
+
+The central design claim (app/analysis/engine.py:7) is that keeping the numbers
+reproducible and the token spend bounded is worth more than letting a model
+re-derive them.
+
+
+================================================================================
+1. PIPELINE OVERVIEW
+================================================================================
+
+    COLLECT                 ENRICH              AGGREGATE
+    ───────                 ──────              ─────────
+    news (RSS)   ─┐
+    series       ─┤──> articles  ──> sentiment ──> theme_sentiment ─┐
+    calendar     ─┤    quotes        themes        region_sentiment │
+    macro (opt)  ─┘    events        relevance     surprises        │
+                                     entities      coverage         │
+                                     dup clusters                   │
+                                                                    │
+                       quotes ─────> SeriesFeatures ────────────────┤
+                                     (momentum, vol, percentile)    │
+                                                                    v
+                                                          read_driver_states()
+                                                          15 DriverState objects
+                                                                    │
+                                        ┌───────────────────────────┤
+                                        v                           v
+                                 sector_impact()          enumerate_scenarios()
+                                 (point view,             (3^k joint states,
+                                  43 sectors)              probability-weighted
+                                        │                  distribution)
+                                        │                           │
+                                        └────────────┬──────────────┘
+                                                     v
+                                          _build_recommendations()
+                                          blend + conviction + stance
+                                                     │
+                                                     v
+                                          scoring.apply_scale()
+                                          100 + 15·z  →  verdict, rating
+                                                     │
+                                                     v
+                                             rules.apply()
+                                          flags + conviction cap
+                                                     │
+                                                     v
+                                               MarketView
+                                    (REST /api/analysis, MCP tools,
+                                     Algotra overlay payload)
+
+Orchestrated by app/services/pipeline.py:61 run_pipeline().
+Each stage is independently failable — a stage that errors is recorded and the
+pipeline continues (pipeline.py:43 _run_step). A market view built from news
+alone is still worth having when the price provider is down.
+
+
+================================================================================
+2. STORAGE LAYER  (app/models.py)
+================================================================================
+
+SQLite via SQLAlchemy. Default sqlite:///./tragent.db (config.py:17).
+
+  sources            feed registry + polling state (etag, last_modified,
+                     consecutive_failures, cooldown_until, poll_count)
+  articles           raw + enriched: sentiment, sentiment_conf, relevance,
+                     themes[], entities[], tickers[], sectors[], dup_of
+  quotes             series, symbol, provider, date, OHLCV
+  macro_points       FRED/EIA observations (optional)
+  events             forward calendar: key, name, date, importance, affects[]
+  analysis_runs      one per persisted view: drivers snapshot, summary,
+                     narrative, usage
+  scenarios          top-20 by probability + 3 worst + 3 best per run
+  recommendations    top-30 sector stances per run
+  insights           agent's durable key/content/tags memory
+  sector_snapshots   forward track record: score, algotra_score, stance,
+                     flags, graded_at, forward_excess_return, correct
+  collection_runs    the cycle ledger (what /api/live reads)
+  agent_turns        per-tool-call transcript of an agent run
+
+Note: only 26 of 2,187 scenarios are persisted per run (engine.py:229). The
+full enumeration lives in the distribution, not in a table someone has to read.
+
+
+================================================================================
+3. STAGE 1 — COLLECTION
+================================================================================
+
+--------------------------------------------------------------------------------
+3.1 NEWS  (app/collectors/news.py, app/collectors/feeds.py)
+--------------------------------------------------------------------------------
+
+~55 RSS/Atom feeds across india | us | singapore | malaysia | global.
+Categories: markets | economy | energy | metals | policy | geopolitics.
+Google News RSS search URLs fill gaps where outlets retired public feeds
+(feeds.py:35 _gnews) — keyless and stable.
+
+Each Feed carries a WEIGHT (default 1.0, range ~0.9–1.3). This weight is used
+later in theme sentiment aggregation, so an editorially curated outlet outranks
+an aggregator hit. Examples: OilPrice.com 1.3, ET Markets 1.2, Livemint 1.0,
+Natural gas news 0.9.
+
+FETCH LOGIC (news.py:118 collect_news), two phases:
+
+  Phase 1 — decide what to poll, fetch all of it concurrently.
+    _FETCH_WORKERS = 8  (news.py:37)
+    Rationale: 56 sequential round trips ≈ 140s; 8 workers ≈ 20s. Feeds are
+    spread across many hosts, and each host still sees one request per cycle.
+
+    Skipped if:
+      - source.enabled is False
+      - source.cooldown_until > now  (counted as "cooling")
+
+  Phase 2 — parse and persist, SINGLE-THREADED.
+    SQLite and the ORM session are never touched from a worker thread.
+
+CONDITIONAL GET (base.py:181 conditional_headers)
+  Sends If-None-Match (etag) and If-Modified-Since (last_modified).
+  A 304 costs a few hundred bytes; a full feed body costs 50–200 KB.
+  This is what makes 10-minute polling affordable rather than abusive.
+  304 is returned to the caller as SUCCESS, never raised.
+
+FAILURE BACKOFF (news.py:31)
+  _BACKOFF_MINUTES = (5, 20, 60, 240, 720)
+  Indexed by min(consecutive_failures - 1, 4). So a feed failing repeatedly
+  goes 5 min → 20 min → 1 h → 4 h → 12 h, then stays at 12 h.
+  On success: consecutive_failures = 0, cooldown_until = None.
+
+HTTP RETRY (base.py:133 fetch)
+  http_max_retries = 3 (config.py:31), sleep = 0.6 * 2^attempt seconds
+  (i.e. 0.6s, 1.2s) between attempts.
+
+  _RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}  → retry as-is
+  _IDENTITY_STATUS  = {403, 406}                            → retry as a
+    DIFFERENT BROWSER. Retrying identically fails identically. Three real
+    browser UA strings are rotated (base.py:27): desktop Mac, Android
+    (motorola edge 60 fusion), Windows. One attempt per alternative UA.
+
+  browser_headers() (base.py:96) sends a coherent full header set, not a bare
+  User-Agent — publishers' bot detection looks at the whole set.
+
+  Accept-Encoding is DERIVED from what is importable (base.py:66), never
+  hard-coded. Claiming `br` without a brotli codec installed produces a silent
+  failure: server compresses, httpx returns raw bytes, XML parser finds no
+  elements, feed yields zero articles with a 200 OK.
+
+DEDUPLICATION AT COLLECTION (two levels; the second is in Stage 2)
+  Level 1 — exact URL.
+    _clean_url (news.py:56) strips utm_*, fbclid, gclid, ref* params.
+    _url_hash = sha256(url.strip().lower())[:32]
+    known_hashes() (news.py:68) loads EVERY url_hash ever stored, deliberately
+    unfiltered by date. A date-filtered version caused a real bug: a feed
+    re-serving an older item produced a duplicate INSERT, violated the UNIQUE
+    constraint on articles.url, aborted the transaction, and silently discarded
+    every article collected that cycle.
+
+  Articles older than news_lookback_days (default 7, config.py:38) are skipped.
+
+SAVEPOINT PER SOURCE (news.py:230)
+  Each feed's batch is flushed inside db.begin_nested(). If one feed still
+  produces a constraint violation, that feed's batch is lost for the cycle
+  rather than the entire run's collection. The stored count is decremented to
+  match what actually committed.
+
+--------------------------------------------------------------------------------
+3.2 PRICE SERIES  (app/collectors/series.py, app/collectors/providers.py)
+--------------------------------------------------------------------------------
+
+55 tracked series in 7 groups: energy, metals, softs, fx, rates, vol, equity.
+Regions: global | us | india | singapore | malaysia.
+
+PROVIDER CHAIN (series.py:165 fetch_one) — tried strictly in order:
+
+    1. yahoo    native symbol (futures "CL=F", indices "^NSEI", FX "USDINR=X")
+                Best fidelity. Rate-limits shared/datacenter IPs hard.
+    2. nasdaq   US-listed proxy ETF/stock ("USO", "GLD", "INDA")
+                Most reliable access from most networks.
+    3. fx       ECB reference rates via Frankfurter. FX only, close-only
+                (open/high/low all mirror the close).
+
+  So `gold` prefers COMEX GC=F and falls back to GLD. Different absolute level,
+  same signal. The `provider` column on every Quote records which one answered,
+  so analysis can distinguish a futures print from a proxy.
+
+CIRCUIT BREAKER (providers.py:34)
+  _TRIP_AFTER = 4 consecutive failures per provider, per process.
+  Once tripped, that provider is not called again for the rest of the run and
+  the chain falls straight through to the next one. Without this, a 55-series
+  run spends minutes retrying a provider that will never answer (Yahoo 429s
+  every request from shared IPs).
+  reset_breakers() is called at the start of every pipeline run and before each
+  watcher series cycle.
+
+DEGRADED vs FAILED (series.py:224) — an important distinction:
+  If a series has NO keyless fallback (no nasdaq, no fx) and Yahoo is
+  unreachable, it is recorded as DEGRADED, not as an error. The pipeline runs
+  fine without it, so it is not reported as something the user must act on.
+  Currently Yahoo-only: palm_oil, us10y, india_vix, sensex, bank_nifty.
+
+  Consequence worth knowing: us10y being degraded means the `us_rates` driver
+  reads ONLY us_treasury_long (a 20Y+ bond ETF). See §14.5.
+
+CONCURRENCY: _FETCH_WORKERS = 8, fetch on workers, write on the main thread.
+LOOKBACK: series_lookback_days = 400 (config.py:39).
+IDEMPOTENCE: existing (series, date) pairs are loaded into a set and skipped.
+
+--------------------------------------------------------------------------------
+3.3 CALENDAR  (app/collectors/calendar.py)
+--------------------------------------------------------------------------------
+
+22 recurring catalysts, COMPUTED from recurrence rules rather than scraped.
+Works offline; never breaks on a site redesign.
+
+RULE GRAMMAR (calendar.py:27):
+    "weekly:<weekday>"              0 = Monday
+    "monthly:<day>"                 e.g. monthly:12
+    "monthly_nth:<weekday>:<n>"     n = -1 means the last one in the month
+
+  _nth_weekday (calendar.py:103) builds the 6 candidate dates from the first of
+  the month, filters to the correct month, then indexes.
+  _occurrences (calendar.py:117) materialises them across the horizon.
+  Invalid dates (day 31 in February) are skipped, not clamped.
+
+  Default horizon 90 days. Each Event carries importance (low|medium|high) and
+  `affects` — a tuple of DRIVER KEYS, which is how the event_risk rule links a
+  calendar entry to a sector recommendation (§11 R5).
+
+  Several entries are honestly labelled approximate in `notes` — FOMC
+  ("meets 8x/year, not monthly. Verify"), RBI MPC ("bi-monthly"), MAS
+  ("semi-annually"), BNM ("6x/year"). The rule engine cannot express those
+  cadences, so it over-generates and says so.
+
+--------------------------------------------------------------------------------
+3.4 MACRO  (app/collectors/macro.py) — OPTIONAL
+--------------------------------------------------------------------------------
+
+FRED (15 series: CPIAUCSL, FEDFUNDS, DGS10, DGS2, UNRATE, T10Y2Y, DTWEXBGS,
+PAYEMS, INDPRO, DCOILWTICO, GOLDAMGBD228NLBM, SLVPRUSD, EXINUS, EXSIUS, EXMAUS)
+and EIA petroleum stocks.
+
+Both require a free API key. Without keys the collector reports `skipped` and
+the rest of the pipeline runs unchanged — it just has fewer macro anchors.
+
+IMPORTANT CONSEQUENCE: with FRED_API_KEY unset, there is NO hard inflation or
+rates data in the system. The `inflation` driver then has market_score = 0.0
+and is carried 100% by news sentiment. See §14.1.
+
+
+================================================================================
+4. STAGE 2 — ENRICHMENT (NLP)
+================================================================================
+app/nlp/enrich.py, app/nlp/lexicon.py, app/nlp/entities.py
+
+Lexicon-based on purpose: deterministic, zero cost, auditable line by line. A
+surprising number can always be traced back to the words that produced it.
+
+--------------------------------------------------------------------------------
+4.1 SENTIMENT  (enrich.py:61 score_sentiment)
+--------------------------------------------------------------------------------
+
+INPUT TEXT is built title-weighted 2x (enrich.py:159):
+
+    blob = f"{title}. {title}. {summary}"
+
+Headlines carry the editorial judgement; body copy dilutes it.
+
+The lexicon is scored from the perspective of THE ASSET THE SENTENCE IS ABOUT,
+not from an equity-investor perspective. "crude slumps" is bearish for crude.
+The sign-flipping into sector impact happens later, in drivers.py.
+Weights range -1.0 (maximally bearish) to +1.0 (maximally bullish).
+
+SCORING ORDER MATTERS — each pass CONSUMES the text it matches:
+
+  PASS 1 — Reversal regexes (lexicon.py:REVERSAL_PATTERNS, 11 patterns).
+    These span intervening words that defeat fixed phrases:
+      "snap a 4-week rally", "ends its three-day winning run"
+    Pattern shape: \bsnaps?\s+(?:\w+[-\s]+){0,4}(?:rally|winning\s+streak|...)\b
+    Matched text is REMOVED before anything else scores, so the reversal
+    reading wins over the constituent word ("rally", "gains") it contains.
+
+    Order within this pass matters too: the bullish
+    "snaps losing streak" (+0.6) is tested BEFORE the bearish
+    "snaps ... rally" (-0.7), or a reversal-of-a-decline reads as a
+    reversal-of-a-rally.
+
+    Also here: "cuts forecast/guidance" -0.7, "raises forecast" +0.7,
+    "hits record high" +0.8, "hits record/multi-year/52-week low" -0.75.
+
+  PASS 2 — Multi-word phrases from LEXICON, longest first.
+    Matched phrases are removed from the text, so "supply glut" scores once as
+    a phrase (-0.7) rather than twice (phrase + "glut"), and "rate cut" (+0.7)
+    is never read as the bearish "cut".
+
+  PASS 3 — Single tokens on what remains.
+    NEGATION: reads BACKWARDS ONLY, over the 3 preceding tokens.
+        weight = -weight * 0.85      (flips but softens)
+      "fails to rally" negates; "rally to fails" does not.
+    INTENSIFIERS: attach on EITHER side — 2 preceding + 2 following tokens.
+        weight *= INTENSIFIERS[w]    (first match wins, then break)
+      "sharply lower" and "falls sharply" are the same claim.
+      Amplifiers: sharply 1.4, steeply 1.4, massively 1.5, dramatically 1.45,
+        significantly 1.3, substantially 1.3, strongly 1.25, heavily 1.3,
+        deeply 1.3, record 1.35, unprecedented 1.5, sudden 1.2
+      Dampeners:  slightly 0.6, marginally 0.55, modestly 0.65, mildly 0.6,
+        somewhat 0.7, slight 0.6, mild 0.6, edged 0.55
+
+  FINAL SCORE — squashed:
+
+        score = tanh(total / 2.5)
+
+    A headline with six bearish words is not six times as bearish as one, it is
+    just clearly bearish.
+
+  CONFIDENCE:
+
+        density    = len(matched) / max(len(tokens), 1)
+        base       = min(1.0, 0.35 + density * 3.0)
+        hedge_mult = 0.55  if hedges >= 2
+                     0.78  if hedges == 1
+                     1.00  otherwise
+        confidence = base * hedge_mult
+
+    HEDGES (lexicon.py) = {may, might, could, possibly, perhaps, likely,
+    expected, forecast, outlook, projected, if, should, would, potential,
+    speculation, rumour, rumor, reportedly, considering, weighing, plans,
+    proposal, proposed}. Hedging means the writer is not asserting the move, so
+    it cuts CONFIDENCE without changing DIRECTION.
+
+  No lexicon match at all → (0.0, 0.0, []).
+  `matched` (the terms that drove it) is truncated to 12 and stored for audit.
+
+--------------------------------------------------------------------------------
+4.2 THEMES  (enrich.py:134 detect_themes)
+--------------------------------------------------------------------------------
+
+Pure substring matching against THEMES (lexicon.py), 21 themes:
+
+  crude, gold, silver, base_metals, natgas, rates_us, rates_india, rates_asean,
+  inflation, currency, flows, earnings, growth, geopolitics, trade_policy,
+  policy, energy_transition, palm_oil, tech_ai, monsoon, credit
+
+An article can carry MANY themes — there is no exclusivity and no scoring.
+Matching is on f" {text.lower()} " (padded), so " ai " matches as a word.
+
+Note: because it is substring-based and unweighted, an article can be tagged
+into a theme on one incidental mention. See §14.2.
+
+--------------------------------------------------------------------------------
+4.3 RELEVANCE  (enrich.py:143 score_relevance)
+--------------------------------------------------------------------------------
+
+    relevance = min(1.0,
+          0.15 * min(len(themes),  4)
+        + 0.12 * min(len(tickers), 4)
+        + 0.20 * (1 if region in {india, us, singapore, malaysia} else 0)
+        + 0.15 * |themes ∩ HIGH_VALUE|
+    )
+
+    HIGH_VALUE = {crude, gold, rates_us, rates_india, inflation, currency,
+                  flows, growth}
+
+Answers "how much should this article influence a trading view at all?"
+Caps at 1.0. Used as a multiplier in theme aggregation (§5.3).
+
+--------------------------------------------------------------------------------
+4.4 ENTITIES AND REGION  (app/nlp/entities.py)
+--------------------------------------------------------------------------------
+
+INDIA_TICKERS: 57 NSE/BSE symbols → (display name, sector, alias tuple).
+Curated, not model-driven: auditable, zero inference cost, and it never
+hallucinates a ticker. The agent layer adds nuance on top; this guarantees a
+floor.
+
+This same map is what ships to Algotra in the overlay payload
+(algotra_bridge.py:symbol_sector_map) — Algotra instruments have no sector
+field, so the mapping travels with the data rather than being duplicated.
+
+extract_tickers returns (tickers, sectors); extract_actors returns named actors
+(OPEC, RBI, Fed...); infer_region overrides the feed's default region when the
+text says otherwise.
+
+--------------------------------------------------------------------------------
+4.5 NEAR-DUPLICATE CLUSTERING  (enrich.py:192 mark_duplicates)
+--------------------------------------------------------------------------------
+
+The same Reuters copy runs in six outlets. Without this, sentiment for one
+event gets six votes and swamps genuinely independent reporting.
+
+    signature(title) = frozenset of tokens where
+                         token not in _STOPWORDS and len(token) > 2
+
+    jaccard(a, b) = |a ∩ b| / |a ∪ b|
+
+    threshold   = 0.62
+    window      = 4 days
+    minimum     = signature must have >= 3 tokens, else skipped entirely
+
+Articles are processed in PUBLISHED-ASCENDING order, so the EARLIEST article in
+a cluster becomes the head and the rest set dup_of = head.id.
+
+Everything downstream filters on `Article.dup_of IS NULL` — cluster heads only.
+
+
+================================================================================
+5. STAGE 3 — AGGREGATION
+================================================================================
+
+--------------------------------------------------------------------------------
+5.1 SERIES FEATURES  (app/analysis/features.py)
+--------------------------------------------------------------------------------
+
+Computed entirely from the local Quote cache — no network, so the agent can
+call these repeatedly with no cost or latency. Values are deliberately
+normalised (z-scores, percentiles) so an $80 crude move and a 0.4 rupee move
+are comparable inputs to the same scenario engine.
+
+MIN_BARS = 30. Fewer bars → compute_features returns None (nothing honest to
+say), and the series simply does not appear in the features dict.
+
+PERCENT CHANGE (features.py:55)
+
+    _pct(series, lookback) = (series[-1] / series[-1-lookback] - 1) * 100
+
+    change_1d  lookback 1        change_3m  lookback 63
+    change_5d  lookback 5        change_6m  lookback 126
+    change_1m  lookback 21       change_1y  lookback 252
+
+    Returns 0.0 if there is not enough history or the prior value is 0.
+
+RETURNS AND VOLATILITY
+
+    returns      = diff(closes) / closes[:-1]     (NaNs from zero prices dropped)
+    vol_window   = last 20 returns (or all, if fewer)
+    volatility   = std(vol_window) * sqrt(252)    # annualised realised vol
+
+POSITION IN RANGE
+
+    window_1y  = last 252 closes (or all)
+    lo, hi     = min(window_1y), max(window_1y)
+    percentile_1y = 0.5           if hi == lo
+                    (last - lo) / (hi - lo)   otherwise      # 0..1
+
+MOVE Z-SCORE — how unusual the last 5 days are, in trailing-vol units
+
+    daily_vol_pct = std(vol_window) * 100
+    move_zscore   = change_5d / (daily_vol_pct * sqrt(5))
+                    (0.0 if daily_vol_pct == 0)
+
+MOVING AVERAGES
+
+    ma50  = mean(last 50 closes)   (or mean of all if < 50 bars)
+    ma200 = mean(last 200 closes)  (or mean of all if < 200 bars)
+    above_50dma  = last > ma50
+    above_200dma = last > ma200
+
+TREND — a three-way label requiring BOTH momentum and position to agree
+
+    up        if change_1m >  2.0  AND  last > ma50
+    down      if change_1m < -2.0  AND  last < ma50
+    sideways  otherwise
+
+MOMENTUM COMPOSITE  (features.py:64 momentum_from_closes)  ★ CORE FORMULA
+
+    momentum_score = tanh(
+          0.35 * (percentile_1y - 0.5) * 2
+        + 0.30 * tanh(change_1m / 8.0)
+        + 0.20 * tanh(change_3m / 15.0)
+        + 0.15 * tanh(move_zscore / 2.0)
+    )
+
+    Range -1..+1. Weights sum to 1.0.
+    Reading: 35% where it sits in its 1-year range, 30% one-month momentum,
+    20% three-month momentum, 15% how violent the last week was.
+    The inner tanh() calls bound each component before blending, so one
+    extreme input cannot dominate; the outer tanh() bounds the result.
+
+    ★ This function is DELIBERATELY EXTRACTED and imported by backtest.py
+      (backtest.py:42) so the historical walk-forward scores a truncated window
+      with exactly the same formula the live path uses. If they ever diverged,
+      the backtest would stop measuring the thing that actually runs. There is
+      one definition, used by both.
+
+CORRELATION MATRIX  (features.py:173)
+
+    Computed in RETURN space, not price space — what actually moves together.
+    Intersection of trading dates, so a market holiday in one country does not
+    silently shift the other series by a day.
+
+    lookback      = 120 shared dates (default)
+    min series    = 30 closes to be included at all
+    min overlap   = 20 shared dates, else the pair scores 0.0
+    zero variance = 0.0
+
+    Core series correlated (engine.py:28): brent, gold, silver, copper, dxy,
+    usdinr, nifty, sp500, sti, klci, us_treasury_long, semis.
+
+--------------------------------------------------------------------------------
+5.2 NEWS SIGNAL  (app/analysis/news_signal.py)
+--------------------------------------------------------------------------------
+
+Three corrections are applied before ANY averaging, because raw headline counts
+are badly biased:
+    recency     a three-day-old story should not weigh like this morning's
+    duplicates  one wire story republished six times gets one vote, not six
+    authority   a curated outlet's market report outranks an aggregator hit
+
+RECENCY DECAY
+
+    HALF_LIFE_HOURS = 24.0
+    recency_weight(age_hours) = 0.5 ** (max(age_hours, 0) / 24)
+
+    A story is worth half as much a day later, a quarter two days later.
+
+PER-ARTICLE WEIGHT IN THEME AGGREGATION  (news_signal.py:59)  ★ CORE FORMULA
+
+    weight = recency_weight(age_hours)
+           * SOURCE_WEIGHTS[source_name]        (feed weight, default 1.0)
+           * max(sentiment_conf, 0.15)          (floor — never fully discard)
+           * (0.4 + 0.6 * relevance)            (0.4 at rel=0, 1.0 at rel=1)
+
+THEME SENTIMENT  (news_signal.py:35 theme_sentiment)
+
+    Filters: published_at >= now - lookback_hours   (default 72)
+             enriched_at IS NOT NULL
+             dup_of IS NULL                        (cluster heads only)
+             relevance >= min_relevance            (default 0.0)
+             article must have at least one theme
+
+    weighted_sentiment = Σ(sentiment · weight) / Σ(weight)
+
+    An article contributes its FULL weight to EVERY theme it carries. Themes
+    are not exclusive and the weight is not divided among them.
+
+    Tallies (note the dead-band):
+        positive  if sentiment >  0.15
+        negative  if sentiment < -0.15
+        neutral   otherwise
+
+    AGREEMENT — how one-sided the corpus is on this theme:
+
+        agreement = |positive - negative| / max(positive + negative, 1)
+
+        1.0 = every article points the same way. Near 0 = the corpus is split
+        and the mean is hiding a disagreement. Neutrals are excluded from the
+        denominator.
+
+    Top 5 headlines are kept per theme, ranked by |sentiment| * weight.
+
+REGION SENTIMENT  (news_signal.py:105)
+
+    A SIMPLER weight — no source weight, no relevance term:
+
+        weight = recency_weight(age_hours) * max(sentiment_conf, 0.15)
+        sentiment = Σ(sentiment · weight) / Σ(weight)
+
+SURPRISES  (news_signal.py:143) — "stories a human would actually stop on"
+
+    Filter: relevance >= 0.3 AND |sentiment| >= 0.3, within 48h
+    impact_score = |sentiment|
+                 * sentiment_conf
+                 * (0.3 + 0.7 * relevance)
+                 * recency_weight(age_hours)
+    Top 15 by impact_score.
+
+CORPUS COVERAGE  (news_signal.py:178) — "is this broad enough to conclude from?"
+
+    Shannon evenness across sources:
+
+        p_i       = count_i / total
+        entropy   = -Σ p_i · ln(p_i)
+        diversity = entropy / ln(number_of_sources)      # 0..1
+
+    Low diversity means one feed is dominating the view. Reported as
+    `source_diversity` on every MarketView.
+    Also returns articles, unique_after_dedupe, duplicates, sources_active,
+    by_region, by_source.
+
+
+================================================================================
+6. STAGE 4 — DRIVER FUSION  ★ THE HEART OF THE SYSTEM
+================================================================================
+app/analysis/drivers.py
+
+15 drivers. Each is defined by:
+    series[]   (series_key, weight) pairs — the price half
+    themes[]   (theme, weight) pairs      — the news half
+    impact{}   sector -> coefficient      — what it DOES when it rises
+    mechanism  a prose explanation of why
+
+SIGN CONVENTION (drivers.py:10): every coefficient is the effect of the driver
+going UP. Range -1 (severe headwind) .. +1 (strong tailwind). These are
+DIRECTIONAL PRIORS, not fitted betas — their job is to make the reasoning
+explicit and arguable rather than hidden inside a model.
+
+--------------------------------------------------------------------------------
+6.1 THE DRIVER TABLE
+--------------------------------------------------------------------------------
+
+  KEY            SERIES (weight)                        THEMES (weight)
+  ─────────────  ─────────────────────────────────────  ──────────────────────
+  crude          brent .6, wti .4                       crude 1.0
+  gold           gold .7, gold_miners .3                gold 1.0
+  silver         silver .7, silver_miners .3            silver 1.0
+  base_metals    copper .5, base_metals .3, steel .2    base_metals 1.0
+  dollar         dxy 1.0                                currency 0.6
+  rupee          usdinr 1.0                             currency 0.5
+  us_rates       us10y .6, us_treasury_long -.4         rates_us 1.0
+  india_rates    (none)                                 rates_india 1.0
+  inflation      (none)                                 inflation 1.0
+  growth         sp500 .3, copper .3, em_broad .2,      growth 1.0
+                 semis .2
+  risk_appetite  vix -.5, us_hy_credit .3,              (none)
+                 india_vix -.2
+  flows          (none)                                 flows 1.0
+  geopolitics    (none)                                 geopolitics .7,
+                                                        trade_policy .3
+  ai_capex       semis .7, us_tech .3                   tech_ai 1.0
+  palm_oil       palm_oil .6, agriculture .4            palm_oil .6, monsoon .4
+
+NEGATIVE SERIES WEIGHTS invert the reading: us_treasury_long -0.4 means a
+FALLING long-bond ETF raises the us_rates driver (bond prices down = yields up).
+Same for vix -0.5 and india_vix -0.2 in risk_appetite (falling vol = risk-on).
+
+FOUR DRIVERS HAVE NO PRICE SERIES AT ALL — india_rates, inflation, flows,
+geopolitics. They are carried entirely by news sentiment, and the confidence
+formula reflects that (below).
+
+ONE DRIVER HAS NO THEMES — risk_appetite is purely mechanical (news_volume 0).
+
+SECTOR SPACE: ALL_SECTORS (drivers.py:312) is the sorted set of every sector any
+driver touches — currently 43. This is the coordinate space for every impact
+vector in the system.
+
+--------------------------------------------------------------------------------
+6.2 READING A DRIVER STATE  (drivers.py:343 read_driver_states)
+--------------------------------------------------------------------------------
+
+PRICE HALF — weighted mean of momentum_score across the driver's series:
+
+    market_score = Σ(feature.momentum_score · weight) / Σ|weight|
+
+    Missing series are simply skipped; the denominator uses only the series
+    that actually resolved. Note it is Σ|weight|, so a negative weight
+    contributes its magnitude to the denominator but flips the numerator.
+
+NEWS HALF — weighted mean of theme sentiment:
+
+    news_score = Σ(theme.weighted_sentiment · weight) / Σ|weight|
+    volume     = Σ(theme.count)
+
+    Themes with zero articles are skipped entirely.
+
+FUSION  ★ CORE FORMULA (drivers.py:388)
+
+    if has_market and has_news:
+        score      = 0.65 * market_score + 0.35 * news_score
+        confidence = 0.55 + min(volume, 40)/40 * 0.35     →  0.55 .. 0.90
+
+    elif has_market only:
+        score      = market_score
+        confidence = 0.60                                  (flat)
+
+    elif has_news only:
+        score      = news_score
+        confidence = 0.25 + min(volume, 40)/40 * 0.35     →  0.25 .. 0.60
+
+    else:
+        score, confidence = 0.0, 0.0
+        evidence = ["no data — driver treated as neutral"]
+
+    Price is weighted higher than news (0.65 vs 0.35) on the stated rationale
+    that "the tape is a settled fact, sentiment is an opinion about the future"
+    (drivers.py:348).
+
+    Article volume saturates at 40 — beyond that, more coverage adds no
+    confidence.
+
+DIRECTION — a dead-band, not a sign test:
+
+    up    if score >  0.12
+    down  if score < -0.12
+    flat  otherwise
+
+    A "flat" driver is EXCLUDED from sector impact entirely (§7).
+
+EVIDENCE STRINGS are assembled per driver and truncated to 6. Each price series
+contributes e.g. "Brent Crude: +5.7% 1m, +2.3% 5d, 76% of 1y range (up)"; each
+theme contributes "news[crude]: -0.16 sentiment across 150 articles".
+
+
+================================================================================
+7. STAGE 5 — SECTOR IMPACT (THE POINT VIEW)
+================================================================================
+drivers.py:417 sector_impact()
+
+For each of the 43 sectors, sum the contribution of every driver that touches it:
+
+    contribution = coefficient · state.score · state.confidence
+
+    sector_score = Σ contribution   over all drivers where:
+                     - the driver has a coefficient for this sector
+                     - state.direction != "flat"          ← flat drivers excluded
+                     - |contribution| >= 0.01             ← noise floor
+
+    stance =  "tailwind"  if total >  0.12
+              "headwind"  if total < -0.12
+              "neutral"   otherwise
+
+Contributions are sorted by |contribution| descending and the TOP 6 are kept, so
+any published number can be explained back to the drivers that produced it.
+
+Note the double weighting: confidence enters here AND enters the scenario
+magnitude (§8.3). A low-confidence driver is damped twice.
+
+
+================================================================================
+8. STAGE 6 — SCENARIO ENUMERATION
+================================================================================
+app/analysis/scenarios.py
+
+THE PROBLEM (scenarios.py:1): "analyse every possibility" across all 15 drivers
+× 3 states is 14,348,907 joint states — enumerable in principle, meaningless in
+practice, since most differ only in drivers that are currently dormant.
+
+THE ANSWER: exhaustive over a JUSTIFIED SUBSPACE. Nothing inside that subspace
+is sampled, pruned or approximated.
+
+--------------------------------------------------------------------------------
+8.1 CHOOSING THE SUBSPACE  (scenarios.py:145)
+--------------------------------------------------------------------------------
+
+    activity(driver) = |score| · confidence
+
+    ranked   = drivers sorted by activity, descending
+    active   = ranked[:max_active] filtered to activity >= min_activity
+
+    max_active   = 7      →  3^7 = 2,187 joint states
+    min_activity = 0.02
+
+    held = every driver NOT in `active`, pinned at its observed direction and
+           reported explicitly in `held_drivers`, so the reduction is visible
+           rather than hidden.
+
+  A driver with no data and no news cannot distinguish scenarios — including it
+  multiplies the state count by 3 and the information by nothing.
+
+  ⚠ NOTE: because activity uses the FUSED score, a driver whose price half and
+    news half disagree can net down below 0.02 and be switched off even when
+    its price move is large. See §14.3.
+
+--------------------------------------------------------------------------------
+8.2 TRANSITION PROBABILITIES  (scenarios.py:63)  ★ CORE FORMULA
+--------------------------------------------------------------------------------
+
+Per driver, P(next state) from its current score and confidence. Trend
+persistence with mean reversion at the extremes.
+
+    k          = 2.2 * max(confidence, 0.05)      # persistence strength
+    reversion  = 0.55 * |score|^2                 # pull back toward middle
+
+    logit_up   =  k·score - (reversion if score > 0 else 0)
+    logit_flat =  0.45 + reversion
+    logit_down = -k·score - (reversion if score < 0 else 0)
+
+    P = softmax(logits)     # exp(v - max) / Σ exp(v - max), numerically safe
+
+  Reading: a driver running hot is more likely to keep going than to flip, but
+  the further it has already run, the more probability mass shifts back to flat.
+  The reversion term penalises ONLY the direction it is already running in, and
+  always feeds `flat`. Confidence scales persistence: an uncertain driver has a
+  flatter distribution.
+
+--------------------------------------------------------------------------------
+8.3 IMPACT OF ONE JOINT STATE  (scenarios.py:98 _impact_vector)
+--------------------------------------------------------------------------------
+
+    _STATE_MULTIPLIER = {"up": +1.0, "flat": 0.0, "down": -1.0}
+
+    "up" realises the full move, "flat" neutralises it, "down" REVERSES it.
+
+    magnitude = max(|base.score|, 0.25) · base.confidence
+                       ↑ floored, so a newly-activating driver still registers
+
+    impact[sector] += coefficient · magnitude · multiplier
+
+    Drivers in the "flat" state short-circuit (multiplier 0) and are skipped.
+
+  Note that `magnitude` uses the driver's CURRENT score, not a hypothetical one.
+  The scenario asks "what if this driver, moving as hard as it currently is,
+  went the other way" — not "what if it moved by some standard amount".
+
+--------------------------------------------------------------------------------
+8.4 JOINT PROBABILITY AND PER-SCENARIO SUMMARY
+--------------------------------------------------------------------------------
+
+    probability = Π P(driver_i = state_i)        over the active drivers
+
+    ⚠ This is a PRODUCT OF MARGINALS — it assumes the active drivers are
+      independent. They are not; several share input series. See §14.4.
+
+    expected_impact (per scenario) = mean(impact.values()) across all 43 sectors
+      — a single scalar used only to rank scenarios globally for best/worst case.
+
+    label = " + ".join("<Driver Label> <state>" for non-flat drivers)
+            or "All active drivers stall" when every active driver is flat.
+
+--------------------------------------------------------------------------------
+8.5 PER-SECTOR DISTRIBUTION  (scenarios.py:210 _sector_distribution)
+--------------------------------------------------------------------------------
+
+This is the payoff of enumerating rather than point-forecasting: each sector
+gets an expected value AND its tails, so a sector with a good mean but a brutal
+5th percentile is visibly different from a boring one.
+
+    samples = [(impact_for_this_sector, probability)] sorted ASCENDING by impact
+    total_p = Σ probability            (≈ 1.0)
+
+    expected_impact = Σ(value · p) / total_p
+
+    PERCENTILES — walk the sorted samples accumulating probability:
+        cumulative += p / total_p
+        p05 = last value where cumulative <= 0.05
+        p50 = last value where cumulative <= 0.50
+        p95 = last value where cumulative <= 0.95
+
+    prob_positive = Σ{p : value > 0.05} / total_p
+                    ↑ note the 0.05 dead-band, NOT "value > 0"
+
+    dispersion    = p95 - p05
+
+    worst_scenario / best_scenario = the LABEL of the single scenario with the
+      min / max impact for this sector (unweighted by probability — these are
+      the extremes of the space, not likely outcomes).
+
+Sectors are returned sorted by expected_impact descending.
+
+
+================================================================================
+9. STAGE 7 — RECOMMENDATIONS
+================================================================================
+engine.py:78 _build_recommendations()
+
+Combines the point view (§7) with the scenario distribution (§8.5).
+
+    blended    = 0.5 · point_score + 0.5 · expected_impact
+
+    robustness = 1 / (1 + max(dispersion, 0) · 1.5)
+
+    conviction = min(1.0, |blended| · 1.6 · robustness)
+
+    stance = "tailwind"  if blended >  0.10
+             "headwind"  if blended < -0.10
+             "neutral"   otherwise
+
+  ★ Conviction DELIBERATELY PENALISES DISPERSION (engine.py:82): a sector with
+    a strong mean but a wide scenario spread is a weaker call than a modest,
+    robust one. At dispersion 0 robustness is 1.0; at dispersion 0.59 (typical
+    for a cyclical like Metals) robustness is ~0.53 — conviction is roughly
+    halved.
+
+  Note the stance threshold here (0.10) differs from the point-view stance
+  threshold in §7 (0.12). The published stance is this one.
+
+    rationale = "; ".join("<Driver> <direction> (<contribution:+.2f>)")
+                over the top 3 drivers, or
+                "no active driver currently touches this sector"
+
+Output is sorted by |score| DESCENDING — so the list is ordered by conviction of
+signal in either direction, not by bullishness.
+
+
+================================================================================
+10. STAGE 8 — THE ALGOTRA SCALE
+================================================================================
+app/analysis/scoring.py — mirrors Algotra/backend/app/services/scoring.py
+
+WHY: two systems describing the same market in different units produce
+contradictory-sounding output the moment they sit on one screen. So Tragent
+converts before it publishes — same formula, same thresholds, same words.
+
+    SCORE_CENTRE  = 100.0
+    SCORE_PER_STD =  15.0
+
+    z(x)  = (x - mean) / std            # population std (numpy default, ddof=0)
+                                        # zero variance → all zeros
+    score = round(100 + 15 · z, 2)
+
+  ★ CROSS-SECTIONAL, computed across the sectors IN THIS PASS ONLY, exactly as
+    Algotra z-scores across its stock universe. A sector scoring 135 is strong
+    RELATIVE TO THE OTHER SECTORS SCORED IN THE SAME PASS. It is not a forecast
+    of any return. The mean of the published scores is always ~100 by
+    construction.
+
+VERDICT (scoring.py:51)
+    "good"     if score >= 120.0        (GOOD_SCORE)
+    "bad"      if score <  100.0        (EXIT_SCORE)
+    "neutral"  otherwise
+
+RATING (scoring.py:60) — momentum-mode thresholds, checked top-down
+    "Strong Buy"  score >= 125.0
+    "Buy"         score >= 110.0
+    "Hold"        score >= 100.0
+    "Neutral"     score >=  88.0
+    "Avoid"       below that
+
+    RATING_ORDER = [Avoid, Neutral, Hold, Buy, Strong Buy]   (worst → best)
+
+STANDING CAVEAT, carried on every payload (scoring.py:44):
+    "Ranking signal, not a prediction. A high score means strong on these
+     factors relative to peers right now. Not validated against a cost-aware
+     backtest — treat as research input only."
+
+
+================================================================================
+11. STAGE 9 — RULE GATES
+================================================================================
+app/analysis/rules.py — applied AFTER scoring, BEFORE anything is published.
+
+A score computed from thin, stale or one-sided evidence is not the same object
+as one computed from broad agreement, even when the number is identical. These
+rules make that difference visible and, where warranted, force conviction down.
+Nothing here silently deletes a view — it downgrades and explains.
+
+THRESHOLDS (rules.py:22)
+    MIN_ARTICLES_FOR_STANCE  = 8      articles needed for a news-only driver
+    MAX_QUOTE_AGE_DAYS       = 7      older than this = stale
+    CONCENTRATION_LIMIT      = 0.70   above this = one bet, not a blend
+    DIVERGENCE_GAP           = 0.45   price/news gap that counts as real
+    EVENT_WINDOW_DAYS        = 5      lookahead for scheduled catalysts
+    FLAGGED_CONVICTION_CAP   = 0.45   ceiling once ANY downgrade fires
+
+THE SIX RULES
+
+  R1  thin_evidence           (warn, DOWNGRADES)
+      Fires when a non-neutral stance rests on a driver with
+      market_score == 0.0 AND news_volume < 8.
+      Below that floor, sentiment is as likely to reflect one outlet's framing
+      as a real shift.
+
+  R2  single_driver           (warn, DOWNGRADES)
+      share = max|contribution| / Σ|contribution|   over the top drivers
+      Fires when share >= 0.70.
+      "N% of this view comes from <driver> alone. It is one bet on one driver."
+
+  R3  price_news_divergence   (info, does NOT downgrade)
+      Fires when, for any contributing driver:
+          market_score · news_score < 0          (opposite signs)
+          AND |market_score - news_score| > 0.45
+      Either half being exactly 0.0 disqualifies the check.
+      Message notes divergence "usually resolves toward the tape".
+
+  R4  stale_prices            (warn, DOWNGRADES)
+      check_freshness (rules.py:210) compares each series' MAX(date) against
+      today - 7 days. Any series below the cutoff is stale.
+      This is a GLOBAL flag — computed once and appended to EVERY
+      recommendation, not per-sector.
+
+  R5  event_risk              (info, does NOT downgrade)
+      Fires when a high-importance Event inside the next 5 days has an
+      `affects` entry intersecting this recommendation's driver keys.
+      Reports the soonest one.
+
+  R6  ranking_not_prediction  (info, does NOT downgrade)
+      Attached to every NON-NEUTRAL stance. Algotra's standing caveat.
+
+APPLICATION (rules.py:221)
+
+    rec["flags"] = [flag dicts]
+
+    if any(flag.downgrades):
+        rec["conviction_uncapped"] = rec["conviction"]        # preserved
+        rec["conviction"] = min(rec["conviction"], 0.45)
+        rec["downgraded_by"] = [rule names that downgraded]
+
+  Only R1, R2 and R4 downgrade. R3, R5 and R6 are informational.
+  The cap is a CEILING, not a multiplier — a conviction already below 0.45 is
+  unchanged, though the flag still appears.
+
+
+================================================================================
+12. VALIDATION LAYERS
+================================================================================
+
+Three separate questions, three separate modules. They are not interchangeable.
+
+--------------------------------------------------------------------------------
+12.1 COEFFICIENT CALIBRATION  (app/analysis/calibration.py)
+     Question: "are the driver→sector MECHANISMS real?"
+--------------------------------------------------------------------------------
+
+The coefficients make a RELATIVE claim ("this sector outperforms when that
+driver rises"), so the regression is on EXCESS returns, not raw ones:
+
+    excess_t = sector_proxy_return_t - benchmark_return_t
+    excess_t = alpha + beta · (driver_proxy_return_t · sign) + e_t
+
+  Regressing raw sector returns would mostly recover market beta and say
+  nothing about the driver. Subtracting the benchmark isolates the
+  driver-specific sensitivity the coefficient actually claims.
+
+OLS BY HAND (calibration.py:151 _ols)
+
+    beta      = Σ(x-x̄)(y-ȳ) / Σ(x-x̄)²
+    alpha     = ȳ - beta·x̄
+    ss_res    = Σ(y - (alpha + beta·x))²
+    ss_tot    = Σ(y-ȳ)²
+    r_squared = 1 - ss_res/ss_tot
+    dof       = n - 2
+    se(beta)  = sqrt( (ss_res/dof) / Σ(x-x̄)² )      # homoskedastic
+    t_stat    = beta / se
+
+VERDICT PER PAIR (calibration.py:124)
+    significant  =  |t| > 2.0
+    sign_agrees  =  (prior > 0) == (beta > 0)
+    verdict      =  "inconclusive"  if not significant
+                    "confirms"      if significant and sign agrees
+                    "CONTRADICTS"   if significant and sign disagrees
+
+    MIN_OBSERVATIONS = 60 shared dates; lookback = 400 most recent.
+
+PROXY DISCIPLINE (calibration.py:40)
+  The proxy MUST be an EQUITY series, because the coefficients describe what
+  happens to companies' earnings and multiples. Testing an equity-sector prior
+  against a commodity-futures ETF (DBB, USO) compares two different things and
+  manufactures contradictions: of course a copper ETF co-moves with copper, but
+  that says nothing about whether Tata Steel outperforms.
+
+    "direct" — the proxy IS the sector (US Technology → us_tech / XLK)
+    "loose"  — same economic exposure, different universe (Metals → steel/SLX).
+               A contradiction here may be the proxy rather than the prior.
+
+  NO_HONEST_PROXY (calibration.py:73) lists 8 sectors deliberately NOT tested,
+  each with a stated reason, so a future reader does not assume oversight:
+  Banking, IT Services, NBFC, Aviation, Oil Marketing, MY Plantation, Paints,
+  FMCG.
+
+  DRIVER_PROXIES (calibration.py:87) maps 9 drivers to one representative
+  series each, with a `sign` to flip inverse readings:
+      us_rates → us_treasury_long, sign -1   (TLT rises when yields fall)
+      risk_appetite → vix, sign -1
+
+PER-DRIVER LABEL (calibration.py:248 coefficient_confidence)
+    Over that driver's SIGNIFICANT fits only:
+        rate = agreeing / significant
+        "supported"     rate >= 0.80
+        "mixed"         rate >= 0.50
+        "contradicted"  rate <  0.50
+        "untested"      no significant fits at all
+
+★ evidence_index() DELIBERATELY DOES NOT replace any coefficient with its
+  fitted beta (calibration.py:234). Refitting priors to the same window they
+  were tested on is "overfitting with extra steps" — the model would then agree
+  with the sample by construction and tell us nothing.
+
+STATED LIMITS (calibration.py:304): one in-sample window of DAILY returns; daily
+co-movement is a faster relationship than the 3–15 day horizon the coefficients
+describe; no multiple-comparison correction. Indicative, not confirmatory.
+
+--------------------------------------------------------------------------------
+12.2 HISTORICAL BACKTEST  (app/analysis/backtest.py)
+     Question: "does the ASSEMBLED RANKING predict anything?"
+--------------------------------------------------------------------------------
+
+Walk-forward. At each date, score sectors using ONLY data available on that
+date, then measure what those sectors did over the next `horizon` trading days.
+
+NO LOOKAHEAD (backtest.py:21): every feature at date t is computed from
+closes[:t+1], and forward returns run from t to t+horizon on a SHARED trading
+calendar (the date-set intersection of every needed series), so an index means
+the same date in every series.
+
+    MIN_LOOKBACK = 120 bars before a date is scoreable
+    horizon defaults to 15 trading days, step 1
+
+SCORING INSIDE THE LOOP (backtest.py:192) — the price-only driver model:
+
+    market_score = Σ(momentum_from_closes(window[:t+1]) · w) / Σ|w|
+    direction    = up/down/flat on the same ±0.12 dead-band
+    confidence   = 0.6 if the driver has any series, else 0.0
+                   ← news is unavailable historically, so price carries it all
+
+    sector_score = Σ coefficient · score · confidence  (flat drivers skipped)
+
+REALISED OUTCOME
+    excess = (proxy[t+h]/proxy[t] - 1) - (bench[t+h]/bench[t] - 1)
+
+UNIVERSE (backtest.py:48 backtest_universe) — two exclusions that would
+otherwise corrupt the rank correlation:
+  1. Sectors no driver touches always score 0 — pure noise in the ranking.
+  2. Sectors SHARING a price proxy (US Energy and Oil & Gas both → XLE) have
+     IDENTICAL realised returns but DIFFERENT predicted scores. A
+     cross-sectional rank correlation reads that as the model disagreeing with
+     itself about the same asset. Keep one; "direct" beats "loose" on a
+     collision.
+
+INFORMATION COEFFICIENT
+    Per date: Spearman rank correlation between predicted scores and realised
+    excess returns (backtest.py:120 _spearman, ties get average ranks so a flat
+    prediction cannot fake a correlation). Requires >= 3 sectors that date.
+
+    IC = mean(per_date_ic)
+
+    ★ OVERLAP CORRECTION (backtest.py:255): overlapping horizons make
+      consecutive ICs correlated, so the naive standard error understates
+      uncertainty. It is widened by sqrt(horizon):
+
+          ic_se = std(ic, ddof=1) / sqrt( len(ic) / horizon )
+          ic_t  = IC / ic_se
+
+      Described in the source as "standard, still-imperfect".
+
+    Calibration note from the docstring (backtest.py:14): an IC of 0.02–0.05 is
+    a genuinely useful equity signal; 0.10+ "would be extraordinary and should
+    invite suspicion of a lookahead bug rather than celebration."
+
+HIT RATE
+    Over predictions with |score| > 0.05 only:
+        hit if (score > 0) == (forward_excess_return > 0)
+
+REPORTED BREAKDOWNS
+    by_bucket (backtest.py:287): mean/median excess return and % positive for
+      5 score buckets — strong tailwind >0.15, tailwind 0.05..0.15,
+      neutral -0.05..0.05, headwind -0.15..-0.05, strong headwind <-0.15.
+    per_sector: n, hit_rate, correlation.
+
+STATED LIMIT: price-driven half ONLY. News sentiment cannot be reconstructed
+historically (the corpus is days old, not months), so it is held neutral. The
+live system has more information than what is tested here; whether that extra
+information helps is something only a forward record can answer.
+
+--------------------------------------------------------------------------------
+12.3 FORWARD TRACK RECORD  (app/analysis/tracking.py)
+     Question: "does the WHOLE system, news included, predict anything?"
+--------------------------------------------------------------------------------
+
+The only honest test of the complete model. Records from the first watcher
+cycle rather than when someone gets around to it, because it takes weeks to
+become meaningful.
+
+    record()  writes one SectorSnapshot per recommendation per day.
+              Idempotent per (date, sector).
+
+    grade()   DEFAULT_HORIZON = 15
+              cutoff = today - (horizon * 1.5) days
+              For each ungraded snapshot older than cutoff:
+                target = snapshot.date + 15 CALENDAR days
+                end    = first trading date >= target present in BOTH series
+                excess = (proxy[end]/proxy[start] - 1)
+                       - (bench[end]/bench[start] - 1)
+                correct = None            if |score| <= 0.05
+                          (score>0)==(excess>0)  otherwise
+
+              Sectors with no price proxy are marked graded_at immediately so
+              they stop being re-examined every run.
+
+    record_card()  SAMPLE WEIGHT — stated honestly rather than implied:
+                "meaningful"          n >= 300
+                "indicative"          n >= 100
+                "too few to interpret"  below that
+
+Grading uses the SAME excess-return convention as the backtest, so the two
+numbers are directly comparable.
+
+
+================================================================================
+13. THE AGENT LAYER
+================================================================================
+app/agent/ — runner.py, tools.py, prompts.py
+
+Sits ABOVE the engine. Reads computed numbers; never re-derives them. Token
+spend is proportional to REASONING, not to re-reading the corpus.
+
+    model            claude-opus-5     (config.py:21)
+    effort           "high"            (config.py:22)
+    max_iterations   24                (config.py:23)
+
+  preflight() (runner.py:61) validates the key before a run, because a full
+  brief makes a dozen tool calls at high effort and discovering a bad key
+  halfway through is expensive.
+
+  Prompt caching: cache_control {"type": "ephemeral"} on the system prompt
+  (runner.py:188).
+
+  pause_turn handling (runner.py:224): the server-side web-search tool can
+  pause a long turn; the loop resumes rather than treating it as completion.
+
+  Tool result caching (tools.py:37):
+      _TTL_SECONDS     =  600.0   market view
+      _CALIBRATION_TTL = 3600.0   calibration fits
+  invalidate_cache() is called at the end of every pipeline run
+  (pipeline.py:131) so the agent reasons about data that was just pulled.
+
+  Every turn is persisted to agent_turns (tool, tool_input, tool_output, text).
+
+⚠ STATUS: the agent layer has never made a live API call — no ANTHROPIC_API_KEY
+  has been set. The 503-without-key path is tested; the live round trip is not.
+  Expect a first-contact bug on the first `make brief`.
+
+
+================================================================================
+14. KNOWN BEHAVIOURS AND SHARP EDGES
+================================================================================
+
+Verified by reading the code and cross-checking against a live run. These are
+properties of the current design, documented so they are not rediscovered.
+
+--------------------------------------------------------------------------------
+14.1 SENTIMENT POLARITY IS NOT DRIVER DIRECTION
+--------------------------------------------------------------------------------
+
+The news half maps theme sentiment directly onto driver direction. For PRICE
+drivers (crude, gold) this is roughly fine — bearish crude copy does track a
+falling barrel. For LEVEL drivers (inflation, india_rates, us_rates) it inverts
+the sign, because negative sentiment means "this is bad news", not "the level
+is falling".
+
+Observed: theme[inflation] = -0.34 across 84 articles set inflation direction
+"down", while the top-weighted headlines driving that score were all about
+inflation pressures BUILDING and rate HIKE risk.
+
+Compounding factors:
+  - `inflation` has market_score 0.0 (no series at all), so with FRED_API_KEY
+    unset there is no hard-data anchor to override sentiment.
+  - `inflation` and `growth` both have coefficient_confidence "untested" with
+    an empty calibration set, yet both are large contributors across the table.
+
+MITIGATION WHEN READING OUTPUT: before trusting a direction, call
+get_theme_breakdown and read the top 5 headlines. Check whether they describe
+the level rising or falling — do not trust the sign of the aggregate alone.
+
+--------------------------------------------------------------------------------
+14.2 THEME TAGGING IS UNWEIGHTED SUBSTRING MATCHING
+--------------------------------------------------------------------------------
+
+detect_themes has no relevance weighting within a theme. An article mentioning
+a theme phrase once carries its FULL weight into that theme's average.
+Observed: a chipmaker-selloff story tagged into the `inflation` theme.
+
+The `agreement` metric (§5.2) is the built-in warning — a theme with agreement
+near 0.43 is a corpus that does not agree with itself.
+
+--------------------------------------------------------------------------------
+14.3 NETTING CAN SWITCH A DRIVER OFF
+--------------------------------------------------------------------------------
+
+Because activity uses the FUSED score (0.65·market + 0.35·news), a driver whose
+halves disagree can net below min_activity = 0.02 and drop out of the scenario
+space entirely.
+
+Observed: crude at market +0.235 vs news -0.164 netted to +0.095 → "flat",
+dormant, excluded from all 2,187 scenarios — while Brent was +5.7% over a month
+at the 76th percentile of its 1-year range.
+
+A dormant driver contributes NOTHING to sector impact (§7 skips flat drivers)
+and appears only in `held_drivers`.
+
+--------------------------------------------------------------------------------
+14.4 SCENARIOS ASSUME DRIVER INDEPENDENCE
+--------------------------------------------------------------------------------
+
+Joint probability is a product of per-driver marginals (§8.4), but the active
+drivers share input series:
+
+    growth and base_metals   both read copper
+    growth and ai_capex      both read semis
+    growth reads sp500 while risk_appetite reads vix
+
+Measured: semis ↔ us_tech correlation 0.9174 over 120 days.
+
+Consequence: the distribution OVERSTATES diversification and UNDERSTATES the
+correlated left tail. Treat published `p05` as optimistic, especially for
+high-dispersion cyclicals.
+
+There is a second circularity worth noting: `growth`'s market score is built
+substantially from the S&P 500, and is then used to rank equity sectors.
+
+--------------------------------------------------------------------------------
+14.5 SOME CALIBRATION IS SELF-REFERENTIAL
+--------------------------------------------------------------------------------
+
+Several drivers are calibrated against a series that is an INPUT to that
+driver's own market_score:
+
+    ai_capex      built from semis + us_tech,  validated against proxy us_tech
+                  → fitted_beta 0.308, t = 26.26, R² = 0.715
+    base_metals   built from copper + basket + steel, proxy "steel"  (t = 7.23)
+    risk_appetite built from vix + hy_credit,  proxy us_tech         (t = 6.12)
+
+Those are variables correlated with themselves, not evidence. Discount any
+calibration whose proxy appears in the driver's own evidence list. The
+genuinely independent confirmations are cross-asset, e.g. crude → US Energy
+(t = 15.7, R² = 0.47).
+
+This means the headline "agreement_rate" from summarise() is optimistic.
+
+--------------------------------------------------------------------------------
+14.6 DEGRADED SERIES CHANGE WHAT A DRIVER MEASURES
+--------------------------------------------------------------------------------
+
+Yahoo-only series with no keyless fallback go degraded silently (by design —
+§3.2). Currently: palm_oil, us10y, india_vix, sensex, bank_nifty.
+
+Consequences:
+  - us_rates loses us10y (weight 0.6) and reads ONLY us_treasury_long — a
+    20Y+ bond ETF. It becomes a LONG-END / term-premium signal, not a policy-
+    rate signal. Sectors keyed to the front end (NBFC, Banking) get the wrong
+    channel.
+  - risk_appetite loses india_vix (weight -0.2).
+  - India is scored with no domestic volatility input and no bank index.
+  - MY Plantation is explicitly untestable (calibration.py:79).
+
+The `freshness` block on every MarketView reports stale series, but DEGRADED is
+different from STALE: a degraded series has no recent bar at all, so it may not
+appear in the staleness check if it was never populated.
+
+--------------------------------------------------------------------------------
+14.7 THE TWO STANCE THRESHOLDS DIFFER
+--------------------------------------------------------------------------------
+
+sector_impact() uses ±0.12 (drivers.py:451).
+_build_recommendations() uses ±0.10 (engine.py:98).
+The published stance is the second. A sector can read "neutral" in
+view.sectors and "tailwind" in view.recommendations.
+
+--------------------------------------------------------------------------------
+14.8 stale_prices IS A GLOBAL FLAG
+--------------------------------------------------------------------------------
+
+R4 is computed once from overall freshness and appended to EVERY
+recommendation, regardless of whether that sector's drivers depend on the stale
+series. When it fires, it caps conviction at 0.45 ACROSS THE WHOLE TABLE.
+
+
+================================================================================
+15. INTERFACES
+================================================================================
+
+MCP SERVER  (app/mcp_server.py) — `make mcp`, stdio, no API key needed.
+  get_market_view          the full computed view
+  get_driver_detail        one driver: state, mechanism, coefficients, fits
+  get_sector_detail        point view + distribution + recommendation
+  get_track_record         backtest + calibration + live record
+  search_news              filter the corpus by theme/region/hours
+  get_series               one series: features + sampled history
+  compare_series           several series + correlation matrix
+  list_scenarios           likely / best / worst, optionally per sector
+  get_upcoming_events      calendar window
+  get_theme_breakdown      per-theme counts, sentiment, agreement, headlines
+  save_insight             durable key/content/tags memory
+  recall_insights          read it back
+  refresh_data             run the pipeline (full=True for a cold refresh)
+
+REST API  (app/api/routes.py, prefix /api) — `make serve`, uvicorn :8100
+  GET  /health                    config + integration status
+  GET  /live                      collection ledger / freshness
+  GET  /catalog                   feeds + series registry
+  POST /collect                   trigger a pipeline run
+  GET  /analysis?verbose=         full MarketView
+  GET  /analysis/overlay          ★ the Algotra payload (see below)
+  GET  /drivers, /drivers/{key}
+  GET  /calibration               coefficient fits
+  GET  /scorecard                 track record
+  GET  /sectors, /scenarios
+  GET  /news, /news/themes
+  GET  /series, /series/{key}
+  GET  /events
+  POST /agent/ask, /agent/brief   (needs ANTHROPIC_API_KEY)
+  GET  /runs, /runs/{id}
+
+CLI  (Makefile)
+  make collect    one pipeline run
+  make watch      the continuous watcher
+  make report     print the current view          (no API key)
+  make calibrate  coefficient fits
+  make scorecard  track record
+  make mcp        run as an MCP server            (no API key)
+  make check      verify the API key (~$0.001)
+  make ask / brief                                (needs API key)
+  make serve      REST API on :8100, docs at /docs
+  make test       scripts/smoke_test.py — 71 offline checks
+
+ALGOTRA BRIDGE  (app/services/algotra_bridge.py) — DEFINED BUT DEACTIVATED
+  ALGOTRA_ENABLED defaults False (config.py:51) and nothing in Tragent sets it.
+  push_overlay() and fetch_universe() call _guard() → IntegrationDisabled, and
+  behind that raise NotImplementedError("Phase 2").
+
+  BUT sector_overlay() is a PURE FUNCTION over a MarketView, so
+  GET /api/analysis/overlay serves the complete payload with the flag still
+  false. Schema "tragent.sector_overlay.v2":
+      generated_at, schema, scale, sectors (43), drivers (15), data_freshness,
+      symbol_sectors (57 NSE/BSE tickers → sector), disclaimer
+
+  Scores are already on Algotra's scale, so no unit conversion is needed on
+  either side. Planned direction is PULL (Algotra reads from Tragent), which
+  keeps Algotra in control of when its scoring inputs change.
+
+
+================================================================================
+16. THE WATCHER  (app/services/watcher.py)
+================================================================================
+
+Each layer refreshes at the rate its source actually changes, not on one global
+tick:
+
+    news       every ~600s   (feeds publish on that order; 304s make it cheap)
+    analysis   after any new article  (~0.3s — free to redo)
+    series     every 3600s   (daily bars; extra polls cost nothing)
+    macro      every 86400s
+    calendar   every 86400s
+
+EVENT BURST (watcher.py:140 event_burst_active)
+    If a high-importance Event falls today or within _EVENT_BURST_WINDOW
+    (3 hours), the news interval drops:
+
+        news_interval = max(120.0, news / 5.0)      # 600 → 120s
+
+    Events carry a date but no clock time, so the WHOLE DAY is treated as live
+    rather than pretending to a precision the data does not have.
+
+ADAPTIVE QUIET BACKOFF
+    _QUIET_GROWTH         = 1.5
+    _QUIET_MAX_MULTIPLIER = 6.0
+    news_interval = news * quiet_multiplier
+
+    A cycle that brings nothing new across the whole feed set stretches the
+    next interval by 1.5x, up to 6x (600s → 3600s). A quiet Sunday costs far
+    fewer requests than a Wednesday afternoon, with no calendar logic.
+
+    sleep_for() caps any single sleep at 300s so the process stays responsive.
+
+FILE LOCK (watcher.py:_Lock)
+    Advisory lock via exclusive file creation at .tragent.lock, holding
+    "<pid> <iso timestamp>". On startup it reads the pid and calls os.kill(pid,
+    0) — signal 0 is an existence check only. A dead pid means a stale lock,
+    which is reclaimed; a live pid raises AlreadyRunning. This keeps two
+    watchers, or a watcher and a manual run, from writing the same SQLite file.
+
+run_cycle() NEVER RAISES — every task is individually wrapped, errors are
+collected, and the cycle is written to collection_runs either way.
+
+
+================================================================================
+17. QUICK FORMULA INDEX
+================================================================================
+
+  momentum_score   tanh(.35·(pct-.5)·2 + .30·tanh(Δ1m/8) + .20·tanh(Δ3m/15)
+                        + .15·tanh(move_z/2))                   features.py:87
+  move_zscore      Δ5d / (daily_vol_pct · √5)                   features.py:132
+  volatility       std(last 20 returns) · √252                  features.py:121
+  percentile_1y    (last - min252) / (max252 - min252)          features.py:125
+
+  recency_weight   0.5 ^ (age_hours / 24)                     news_signal.py:32
+  article_weight   recency · source_w · max(conf,.15)
+                   · (0.4 + 0.6·relevance)                    news_signal.py:59
+  theme_sentiment  Σ(sent·w) / Σw                             news_signal.py:86
+  agreement        |pos - neg| / max(pos+neg, 1)              news_signal.py:91
+  diversity        -Σ p·ln(p) / ln(n_sources)                news_signal.py:198
+
+  sentiment        tanh(Σ weights / 2.5)                          enrich.py:124
+  sent_confidence  min(1, .35 + density·3) · hedge_mult           enrich.py:128
+  relevance        .15·themes + .12·tickers + .2·region
+                   + .15·high_value_themes, capped 1.0            enrich.py:143
+  jaccard          |a∩b| / |a∪b|,  threshold 0.62                 enrich.py:186
+
+  driver_score     0.65·market + 0.35·news                       drivers.py:390
+  driver_conf      0.55 + min(vol,40)/40·0.35   (both halves)     drivers.py:391
+                   0.60                          (price only)     drivers.py:394
+                   0.25 + min(vol,40)/40·0.35   (news only)       drivers.py:397
+  contribution     coefficient · score · confidence               drivers.py:434
+
+  transition       softmax(k·s - rev,  0.45 + rev,  -k·s - rev)
+                   where k = 2.2·conf, rev = 0.55·s²            scenarios.py:78
+  activity         |score| · confidence                         scenarios.py:92
+  scenario_impact  coefficient · max(|s|,0.25)·conf · multiplier
+                                                               scenarios.py:113
+  joint_prob       Π P(driver_i = state_i)                     scenarios.py:174
+  prob_positive    Σ{p : value > 0.05} / Σp                    scenarios.py:238
+  dispersion       p95 - p05                                   scenarios.py:250
+
+  blended          0.5·point + 0.5·expected                       engine.py:94
+  robustness       1 / (1 + dispersion·1.5)                       engine.py:95
+  conviction       min(1, |blended|·1.6·robustness)                engine.py:96
+
+  algotra_score    100 + 15·z(score)                              scoring.py:86
+  ols_beta         Σ(x-x̄)(y-ȳ) / Σ(x-x̄)²                      calibration.py:159
+  ols_t            beta / sqrt((ss_res/(n-2)) / Σ(x-x̄)²)      calibration.py:174
+  IC               mean(per-date Spearman)                       backtest.py:250
+  ic_se            std(ic, ddof=1) / √(n/horizon)                backtest.py:255
+
+
+================================================================================
+END
+================================================================================
